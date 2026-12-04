@@ -85,6 +85,9 @@ class Message:
     filename: str | None = None
     # ID of the message this one is replying to (NULL for non-replies).
     quoted_message_id: str | None = None
+    # Whether the message @-mentions our own account (messages.mentions_me).
+    # Always False on stores written by a bridge that predates the column.
+    mentions_me: bool = False
 
 
 @dataclass
@@ -176,6 +179,7 @@ def msg_to_dict(message: Message, include_sender_name: bool = True) -> dict[str,
         "media_type": message.media_type,
         "reaction_to_message_id": (message.filename if message.media_type == "reaction" else None),
         "quoted_message_id": message.quoted_message_id,
+        "mentions_me": message.mentions_me,
     }
 
 
@@ -208,6 +212,16 @@ def _last_read_time_select(cursor: sqlite3.Cursor, table_alias: str) -> str:
     """
     columns = {row[1] for row in cursor.execute("PRAGMA table_info(chats)").fetchall()}
     return f"{table_alias}.last_read_time" if "last_read_time" in columns else "NULL"
+
+
+def _mentions_me_select(cursor: sqlite3.Cursor) -> str:
+    """SELECT expression for messages.mentions_me, or a 0 literal.
+
+    Stores written by a bridge that predates the column have no mention flags:
+    their messages report mentions_me = False and never match mentions_me_only.
+    """
+    columns = {row[1] for row in cursor.execute("PRAGMA table_info(messages)").fetchall()}
+    return "messages.mentions_me" if "mentions_me" in columns else "0"
 
 
 def _last_message_join(chat_alias: str, msg_alias: str) -> str:
@@ -519,6 +533,7 @@ def list_messages(
     context_before: int = 1,
     context_after: int = 1,
     sort_by: str = "newest",
+    mentions_me_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Get messages matching the specified criteria with optional context.
 
@@ -534,6 +549,7 @@ def list_messages(
         context_before: Number of messages to include before each match (default 1)
         context_after: Number of messages to include after each match (default 1)
         sort_by: Sort order - "newest" (default) or "oldest" for chronological ordering
+        mentions_me_only: Only match messages that @-mention our own account (default False)
 
     Returns:
         List of message dictionaries with id, timestamp, sender, content, etc.
@@ -541,10 +557,11 @@ def list_messages(
     try:
         conn = _connect_messages_db()
         cursor = conn.cursor()
+        mentions_me = _mentions_me_select(cursor)
 
         # Build base query
         query_parts = [
-            "SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename FROM messages"
+            f"SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename, {mentions_me} FROM messages"
         ]
         query_parts.append("JOIN chats ON messages.chat_jid = chats.jid")
         where_clauses = []
@@ -585,6 +602,9 @@ def list_messages(
             where_clauses.append("(instr(LOWER(messages.content), LOWER(?)) > 0 OR instr(messages.content, ?) > 0)")
             params.extend([query, query])
 
+        if mentions_me_only:
+            where_clauses.append(f"{mentions_me} = 1")
+
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))
 
@@ -611,6 +631,7 @@ def list_messages(
                 media_type=msg[7],
                 quoted_message_id=msg[8] if len(msg) > 8 else None,
                 filename=msg[9] if len(msg) > 9 else None,
+                mentions_me=bool(msg[10]),
             )
             result.append(message)
 
@@ -650,11 +671,12 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
     try:
         conn = _connect_messages_db()
         cursor = conn.cursor()
+        mentions_me = _mentions_me_select(cursor)
 
         # Get the target message first
         cursor.execute(
-            """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type, messages.quoted_message_id, messages.filename
+            f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type, messages.quoted_message_id, messages.filename, {mentions_me}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.id = ?
@@ -677,12 +699,13 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
             media_type=msg_data[8],
             quoted_message_id=msg_data[9] if len(msg_data) > 9 else None,
             filename=msg_data[10] if len(msg_data) > 10 else None,
+            mentions_me=bool(msg_data[11]),
         )
 
         # Get messages before
         cursor.execute(
-            """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename
+            f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename, {mentions_me}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND messages.timestamp < ?
@@ -706,13 +729,14 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
                     media_type=msg[7],
                     quoted_message_id=msg[8] if len(msg) > 8 else None,
                     filename=msg[9] if len(msg) > 9 else None,
+                    mentions_me=bool(msg[10]),
                 )
             )
 
         # Get messages after
         cursor.execute(
-            """
-            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename
+            f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type, messages.quoted_message_id, messages.filename, {mentions_me}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
             WHERE messages.chat_jid = ? AND messages.timestamp > ?
@@ -736,6 +760,7 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> Mes
                     media_type=msg[7],
                     quoted_message_id=msg[8] if len(msg) > 8 else None,
                     filename=msg[9] if len(msg) > 9 else None,
+                    mentions_me=bool(msg[10]),
                 )
             )
 

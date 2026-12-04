@@ -212,12 +212,20 @@ Get messages with filters, date ranges, and sorting.
 - `before_date` (optional): Messages before this date (YYYY-MM-DD)
 - `after_date` (optional): Messages after this date (YYYY-MM-DD)
 - `sort_by` (optional): "newest" or "oldest" (default "newest")
+- `mentions_me_only` (optional): Only match messages that @-mention your own account (default false). Surrounding context is still included unless `include_context` is false
+
+Each message includes `mentions_me`: true when it @-mentions your own account,
+whether WhatsApp addressed the mention to your phone number or your LID. The
+bridge sets it for live and history-sync messages as it stores them; messages
+stored before upgrading are not backfilled, and a `messages.db` from an older
+bridge reports `false` for every message.
 
 **Natural Language Examples:**
 
 - "Show me the last 100 messages from today"
 - "Get messages from the family group chat"
 - "Find messages from last week"
+- "Where was I tagged in groups today?"
 
 #### `send_message`
 

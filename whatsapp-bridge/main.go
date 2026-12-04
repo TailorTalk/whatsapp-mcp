@@ -295,6 +295,9 @@ func ensureMessageStoreSchema(db *sql.DB) error {
 	if err := ensureColumn(db, "messages", "quoted_message_id", "TEXT"); err != nil {
 		return fmt.Errorf("failed to ensure messages.quoted_message_id column: %w", err)
 	}
+	if err := ensureColumn(db, "messages", "mentions_me", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("failed to ensure messages.mentions_me column: %w", err)
+	}
 	return nil
 }
 
@@ -911,7 +914,7 @@ func (store *MessageStore) MaxMessageTimestamp(chatJID string, ids []string) (ti
 // Store a message in the database
 func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
-	quotedMessageId string) error {
+	quotedMessageId string, mentionsMe bool) error {
 	// Only store if there's actual content or media
 	if content == "" && mediaType == "" {
 		return nil
@@ -927,10 +930,12 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		qmid = quotedMessageId
 	}
 
+	// mentions_me only ever goes 0 -> 1 on conflict: a re-store that lacks
+	// ContextInfo (e.g. a reaction or send echo) must not clear the flag.
 	_, err := store.db.Exec(
 		`INSERT INTO messages
-		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, quoted_message_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length, quoted_message_id, mentions_me)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id, chat_jid) DO UPDATE SET
 			sender = excluded.sender,
 			content = CASE
@@ -948,8 +953,9 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			file_sha256 = excluded.file_sha256,
 			file_enc_sha256 = excluded.file_enc_sha256,
 			file_length = excluded.file_length,
-			quoted_message_id = COALESCE(excluded.quoted_message_id, messages.quoted_message_id)`,
-		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, qmid,
+			quoted_message_id = COALESCE(excluded.quoted_message_id, messages.quoted_message_id),
+			mentions_me = MAX(messages.mentions_me, excluded.mentions_me)`,
+		id, chatJID, sender, content, timestamp, isFromMe, mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, qmid, mentionsMe,
 	)
 	return err
 }
@@ -1762,7 +1768,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, messageStore *MessageStore, r
 		}
 		if storeErr := messageStore.StoreMessage(
 			resp.ID, chatJID, senderUser, message, timestamp, true,
-			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, quotedMsgID,
+			mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength, quotedMsgID, false,
 		); storeErr != nil {
 			fmt.Printf("Warning: failed to persist outbound message: %v\n", storeErr)
 		}
@@ -1846,6 +1852,37 @@ func extractMentionedJIDs(msg *waProto.Message) []string {
 	}
 
 	return append([]string(nil), contextInfo.MentionedJID...)
+}
+
+// mentionsOwnAccount reports whether mentioned (ContextInfo.MentionedJID)
+// names our own account by its phone-number JID or its LID. Groups address
+// mentions in either form; device and agent suffixes are ignored.
+func mentionsOwnAccount(mentioned []string, ownPN *types.JID, ownLID types.JID) bool {
+	for _, raw := range mentioned {
+		jid, err := types.ParseJID(raw)
+		if err != nil || jid.User == "" {
+			continue
+		}
+		switch jid.Server {
+		case types.DefaultUserServer:
+			if ownPN != nil && jid.User == ownPN.User {
+				return true
+			}
+		case types.HiddenUserServer:
+			if !ownLID.IsEmpty() && jid.User == ownLID.User {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// messageMentionsMe applies mentionsOwnAccount to the client's own identity.
+func messageMentionsMe(client *whatsmeow.Client, mentioned []string) bool {
+	if len(mentioned) == 0 || client == nil || client.Store == nil {
+		return false
+	}
+	return mentionsOwnAccount(mentioned, client.Store.ID, client.Store.LID)
 }
 
 // Extract media info from a message. Filenames embed the message ID so that
@@ -2118,7 +2155,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 			if err := messageStore.StoreMessage(
 				msg.Info.ID, chatJID, sender, emoji,
 				msgTimestamp, msg.Info.IsFromMe,
-				"reaction", reactedToID, "", nil, nil, nil, 0, "",
+				"reaction", reactedToID, "", nil, nil, nil, 0, "", false,
 			); err != nil {
 				logger.Warnf("Failed to store reaction: %v", err)
 			}
@@ -2168,6 +2205,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		fileEncSHA256,
 		fileLength,
 		quotedMessageId,
+		messageMentionsMe(client, mentionedJIDs),
 	)
 	stored := err == nil
 	if !stored {
@@ -3735,6 +3773,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					fileEncSHA256,
 					fileLength,
 					"", // quoted_message_id: history sync does not carry ContextInfo
+					messageMentionsMe(client, extractMentionedJIDs(unwrapMessageContent(msg.Message.Message))),
 				)
 				if err != nil {
 					logger.Warnf("Failed to store history message: %v", err)

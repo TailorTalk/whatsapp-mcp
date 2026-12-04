@@ -197,10 +197,12 @@ def list_messages(
     context_before: int = 1,
     context_after: int = 1,
     sort_by: str = "newest",
+    mentions_me_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Get WhatsApp messages matching specified criteria with optional context.
 
-    Each message includes sender_display showing "Name (phone)" for easy identification.
+    Each message includes sender_display showing "Name (phone)" for easy identification,
+    and mentions_me: true when the message @-mentions our own account.
 
     Args:
         after: ISO-8601 date string (e.g., "2026-01-01" or "2026-01-01T09:00:00")
@@ -214,6 +216,9 @@ def list_messages(
         context_before: Messages to include before each match (default 1)
         context_after: Messages to include after each match (default 1)
         sort_by: "newest" (default, most recent first) or "oldest" (chronological)
+        mentions_me_only: Only match messages that @-mention our own account, e.g. to find
+                          where we were tagged in groups (default False). Context messages
+                          are still included unless include_context is False.
     """
     # Cap limit at 500 to prevent excessive queries
     limit = max(1, min(limit, 500))
@@ -230,6 +235,7 @@ def list_messages(
         context_before=context_before,
         context_after=context_after,
         sort_by=sort_by,
+        mentions_me_only=mentions_me_only,
     )
     return messages
 
