@@ -3159,6 +3159,9 @@ func main() {
 	connection.qrChannel = func(ctx context.Context) (<-chan whatsmeow.QRChannelItem, error) {
 		return connection.client.Load().GetQRChannel(ctx)
 	}
+	connection.pairPhone = func(ctx context.Context, phone string) (string, error) {
+		return connection.client.Load().PairPhone(ctx, phone, true, whatsmeow.PairClientChrome, "Chrome (Linux)")
+	}
 	var registerEvents func(*whatsmeow.Client)
 	connection.preparePairing = func() { connection.replaceDeletedClient(container.NewDevice, registerEvents) }
 	if info, err := os.Stdout.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {

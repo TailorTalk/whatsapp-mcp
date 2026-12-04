@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -197,4 +198,123 @@ func TestPairSuccessStillTimesOutAndCanRetryAuthentication(t *testing.T) {
 	c.wg.Wait()
 	c.reconnect()
 	waitConnection(t, c, "connected")
+}
+
+func pairPhoneRequest(mux http.Handler, method, token, body string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, "http://127.0.0.1:8080/api/connection/pair-phone", strings.NewReader(body))
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	recorder := httptest.NewRecorder()
+	mux.ServeHTTP(recorder, req)
+	return recorder
+}
+func TestPairPhoneRejectsInvalidRequests(t *testing.T) {
+	c, _, attempts := pairingFixture(t)
+	c.pairPhone = func(context.Context, string) (string, error) {
+		t.Error("PairPhone called for an invalid request")
+		return "", nil
+	}
+	mux := newRESTMux(newTestClient(&mockLIDStore{}), newTestMessageStore(t), 8080, "test-token", nil, c)
+	if got := pairPhoneRequest(mux, "POST", "", `{"phone":"15551234567"}`).Code; got != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated request got %d", got)
+	}
+	if got := pairPhoneRequest(mux, "GET", "test-token", "").Code; got != http.StatusMethodNotAllowed {
+		t.Fatalf("GET got %d", got)
+	}
+	for _, body := range []string{
+		`not json`, `{}`, `{"phone":""}`,
+		`{"phone":"+1 555 010"}`,        // 7 digits
+		`{"phone":"1234567890123456"}`,  // 16 digits
+		`{"phone":"+1 (555) 123-4567"}`, // parentheses are not stripped
+		`{"phone":"91abc8765432"}`,      // letters
+		`{"phone":"0091 98765 43210"}`,  // trunk/international prefix instead of country code
+	} {
+		recorder := pairPhoneRequest(mux, "POST", "test-token", body)
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s got %d: %s", body, recorder.Code, recorder.Body.String())
+		}
+	}
+	if attempts.Load() != 0 {
+		t.Fatal("invalid request started a connection attempt")
+	}
+}
+func TestPairPhoneConflictsWhenAlreadyLinked(t *testing.T) {
+	c := newConnectionManager(true)
+	t.Cleanup(c.cancel)
+	c.handleEvent(&events.Connected{})
+	c.pairPhone = func(context.Context, string) (string, error) {
+		t.Error("PairPhone called on a linked device")
+		return "", nil
+	}
+	mux := newRESTMux(newTestClient(&mockLIDStore{}), newTestMessageStore(t), 8080, "test-token", nil, c)
+	recorder := pairPhoneRequest(mux, "POST", "test-token", `{"phone":"15551234567"}`)
+	var status connectionStatus
+	if err := json.Unmarshal(recorder.Body.Bytes(), &status); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.Code != http.StatusConflict || status.State != "connected" || !status.Paired {
+		t.Fatalf("got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+func TestPairPhoneReturnsCodeAfterFirstQR(t *testing.T) {
+	c, codes, attempts := pairingFixture(t)
+	phones := make(chan string, 1)
+	c.pairPhone = func(_ context.Context, phone string) (string, error) {
+		if c.snapshot().State != "pairing" {
+			t.Error("PairPhone called before the first QR event")
+		}
+		phones <- phone
+		return "ABCD-EFGH", nil
+	}
+	mux := newRESTMux(newTestClient(&mockLIDStore{}), newTestMessageStore(t), 8080, "test-token", nil, c)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- pairPhoneRequest(mux, "POST", "test-token", `{"phone":"+1 555-123-4567"}`) }()
+	// The request itself starts the unpaired attempt, then waits for its QR.
+	waitConnection(t, c, "connecting")
+	select {
+	case <-phones:
+		t.Fatal("PairPhone called before the first QR event")
+	case <-time.After(100 * time.Millisecond):
+	}
+	codes <- whatsmeow.QRChannelItem{Event: "code", Code: "qr-secret", Timeout: time.Minute}
+	var recorder *httptest.ResponseRecorder
+	select {
+	case recorder = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pair-phone request did not return after the first QR event")
+	}
+	var body map[string]string
+	if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if recorder.Code != http.StatusOK || body["code"] != "ABCD-EFGH" || body["phone"] != "15551234567" || len(body) != 2 {
+		t.Fatalf("got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if recorder.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("pairing code may be cached")
+	}
+	if got := <-phones; got != "15551234567" || attempts.Load() != 1 {
+		t.Fatalf("PairPhone got %q after %d attempts", got, attempts.Load())
+	}
+	// Linking then completes through the unchanged QR-channel success path.
+	c.handleEvent(&events.Connected{})
+	codes <- whatsmeow.QRChannelSuccess
+	waitConnection(t, c, "connected")
+}
+func TestPairPhoneTimesOutWithoutQR(t *testing.T) {
+	c, _, attempts := pairingFixture(t)
+	c.pairCodeTimeout = 50 * time.Millisecond
+	c.pairPhone = func(context.Context, string) (string, error) {
+		t.Error("PairPhone called without a QR event")
+		return "", nil
+	}
+	mux := newRESTMux(newTestClient(&mockLIDStore{}), newTestMessageStore(t), 8080, "test-token", nil, c)
+	recorder := pairPhoneRequest(mux, "POST", "test-token", `{"phone":"15551234567"}`)
+	if recorder.Code != http.StatusGatewayTimeout || !strings.Contains(recorder.Body.String(), `"state":"connecting"`) {
+		t.Fatalf("got %d: %s", recorder.Code, recorder.Body.String())
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("expected one connection attempt, got %d", attempts.Load())
+	}
 }

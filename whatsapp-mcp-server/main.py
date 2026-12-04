@@ -22,6 +22,9 @@ from whatsapp import (
     get_chat as whatsapp_get_chat,
 )
 from whatsapp import (
+    get_connection_status as whatsapp_get_connection_status,
+)
+from whatsapp import (
     get_contact_chats as whatsapp_get_contact_chats,
 )
 from whatsapp import (
@@ -44,6 +47,9 @@ from whatsapp import (
 )
 from whatsapp import (
     mark_messages_read as whatsapp_mark_messages_read,
+)
+from whatsapp import (
+    request_pairing_code as whatsapp_request_pairing_code,
 )
 from whatsapp import (
     search_contacts as whatsapp_search_contacts,
@@ -592,6 +598,46 @@ def transcribe_audio(message_id: str, chat_jid: str, force: bool = False) -> dic
         "message": "Transcribed",
         "transcript": f"{transcription.label(model, provider)}{text}",
     }
+
+
+@mcp.tool()
+def connection_status() -> dict[str, Any]:
+    """Get the bridge's WhatsApp connection state.
+
+    Use this to check whether WhatsApp is linked before relying on sends, or to
+    diagnose missing messages. QR pairing data is never returned.
+
+    Returns:
+        A dictionary with success plus the bridge's state (connected, pairing,
+        logged_out, disconnected, outdated, connecting or error), connected, paired,
+        message, lastError and updatedAt. If paired is false (e.g. state logged_out),
+        relink with link_with_phone_code. A disconnected or error state on a paired
+        bridge is retried automatically; outdated needs a bridge update.
+    """
+    return whatsapp_get_connection_status()
+
+
+@mcp.tool()
+def link_with_phone_code(phone: str) -> dict[str, Any]:
+    """Link WhatsApp to this bridge with a phone-number pairing code instead of a QR scan.
+
+    Use when connection_status shows paired=false (e.g. after being logged out).
+    Give the returned code to whoever holds the phone for that number and have them
+    enter it promptly: it only works while the bridge's linking session is open
+    (about 2-3 minutes). If linking does not complete, call this again for a new
+    code. Fails with the current status if the bridge is already linked. Can take
+    up to ~30 seconds while the bridge opens a linking session.
+
+    Args:
+        phone: The WhatsApp account's own phone number in international format with
+               country code, e.g. "+91 98765 43210" or "919876543210" (+, spaces
+               and dashes are ignored).
+
+    Returns:
+        On success: success, code (e.g. "ABCD-EFGH"), phone and a one-line
+        instruction for the phone. Otherwise success=false with a message.
+    """
+    return whatsapp_request_pairing_code(phone)
 
 
 def shutdown_handler(signum, frame):

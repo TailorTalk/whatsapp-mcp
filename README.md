@@ -143,6 +143,31 @@ Add to your Cursor MCP settings (`~/.cursor/mcp.json`):
 
 Messages include `sender_display` showing "Name (phone)" format for easy identification by agents.
 
+### Connection Operations
+
+#### `connection_status`
+
+Report the bridge's WhatsApp connection: `state`, `connected`, `paired`,
+`message`, `lastError`, and `updatedAt` (from `GET /api/connection`). QR data is
+never returned.
+
+#### `link_with_phone_code`
+
+Link (or relink) WhatsApp with a phone-number pairing code instead of a QR scan,
+via `POST /api/connection/pair-phone`. Returns the code and a one-line
+instruction: on the phone, WhatsApp → Linked devices → Link a device → "Link
+with phone number instead", then enter the code. Fails with the current status
+if the bridge is already linked.
+
+**Parameters:**
+
+- `phone` (required): The WhatsApp account's own number with country code (e.g. `+91 98765 43210`)
+
+**Natural Language Examples:**
+
+- "Is WhatsApp still connected?"
+- "WhatsApp got logged out, relink it to +91 98765 43210"
+
 ### Contact Operations
 
 #### `search_contacts`
@@ -569,12 +594,26 @@ The authenticated bridge API remains available before linking:
 - `POST /api/connection/reconnect` retries the saved session or requests a new
   pairing QR if unpaired. Repeated requests share one connection attempt. It
   never deletes the databases or logs QR data when running in the background.
+- `POST /api/connection/pair-phone` with `{"phone": "<number with country code>"}`
+  links by phone-number pairing code instead of a QR scan, for headless servers.
+  `+`, spaces and dashes are ignored; 8–15 digits are required (400 otherwise).
+  It starts a pairing attempt if none is running, waits up to 30 seconds for
+  WhatsApp to open a linking session, and returns `{"code": "ABCD-EFGH", "phone": "…"}`.
+  On the phone: WhatsApp → **Linked devices → Link a device → Link with phone
+  number instead**, then enter the code promptly; it only works while the
+  linking session is open (about 2–3 minutes). Returns 409 with the current
+  status if the bridge is already linked, 504 if no linking session opened in
+  time, and 502 if WhatsApp refused the request. The code is never logged.
 - `GET /api/health` keeps its 200/503 readiness behavior and includes the current
   `state`, `paired`, `message`, and `lastError`, without QR data.
 
 AutoHub displays this status and QR at `/ui/whatsapp`. From your phone, use
 WhatsApp **Linked Devices → Link a Device**. A healthy existing session reconnects
 without scanning a new QR.
+
+MCP clients can use the `connection_status` and `link_with_phone_code` tools
+(see [Connection Operations](#connection-operations)) to check and relink
+without access to the bridge host.
 
 ### Where runtime data is stored
 

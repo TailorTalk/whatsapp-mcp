@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,11 +49,14 @@ type connectionManager struct {
 	qrChannel      func(context.Context) (<-chan whatsmeow.QRChannelItem, error)
 	preparePairing func()
 	renderQR       func(string)
+	// pairPhone requests a phone-number pairing code on the current client.
+	pairPhone       func(ctx context.Context, phone string) (string, error)
+	pairCodeTimeout time.Duration
 }
 
 func newConnectionManager(paired bool) *connectionManager {
 	ctx, cancel := context.WithCancel(context.Background())
-	return &connectionManager{ctx: ctx, cancel: cancel, authTimeout: 45 * time.Second, status: connectionStatus{
+	return &connectionManager{ctx: ctx, cancel: cancel, authTimeout: 45 * time.Second, pairCodeTimeout: 30 * time.Second, status: connectionStatus{
 		State: "disconnected", Paired: paired, Message: "WhatsApp is disconnected.", UpdatedAt: time.Now().UTC(),
 	}}
 }
@@ -246,6 +251,59 @@ func (c *connectionManager) waitForAuthentication() {
 	}
 }
 
+// errAlreadyPaired means the saved session is still linked; a pairing code
+// cannot replace it until WhatsApp logs this device out.
+var errAlreadyPaired = errors.New("already paired")
+
+var errInvalidPairingPhone = errors.New("phone must be the full international number: 8-15 digits including the country code, no leading 0 (+, spaces and dashes are ignored)")
+
+// pairingKickInterval spaces out new unpaired attempts while a pairing-code
+// request waits, so a connect that fails fast cannot spin.
+const pairingKickInterval = 5 * time.Second
+
+// normalizePairingPhone strips +, spaces and dashes and validates what is left.
+func normalizePairingPhone(raw string) (string, error) {
+	phone := strings.NewReplacer("+", "", " ", "", "-", "").Replace(strings.TrimSpace(raw))
+	if len(phone) < 8 || len(phone) > 15 || phone[0] == '0' {
+		return "", errInvalidPairingPhone
+	}
+	for _, r := range phone {
+		if r < '0' || r > '9' {
+			return "", errInvalidPairingPhone
+		}
+	}
+	return phone, nil
+}
+
+// requestPairingCode links by phone number instead of QR. whatsmeow accepts
+// PairPhone only on a connected login socket after the first QR event, and the
+// state machine enters "pairing" only on a QR code, so wait for that state,
+// starting an unpaired attempt when none is running.
+func (c *connectionManager) requestPairingCode(ctx context.Context, phone string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.pairCodeTimeout)
+	defer cancel()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	var lastKick time.Time
+	for {
+		s := c.snapshot()
+		switch {
+		case s.Paired:
+			return "", errAlreadyPaired
+		case s.State == "pairing":
+			return c.pairPhone(ctx, phone)
+		case s.State != "connecting" && time.Since(lastKick) >= pairingKickInterval:
+			c.reconnect()
+			lastKick = time.Now()
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func (c *connectionManager) start() {
 	c.reconnect()
 	c.wg.Add(1)
@@ -296,5 +354,48 @@ func (c *connectionManager) register(mux *http.ServeMux, auth func(http.HandlerF
 		}
 		c.reconnect()
 		serve(w, r)
+	}))
+	mux.HandleFunc("/api/connection/pair-phone", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		fail := func(status int, message string, withStatus bool) {
+			body := map[string]interface{}{"error": message}
+			if withStatus {
+				body["status"] = c.snapshot()
+			}
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(body)
+		}
+		var req struct {
+			Phone string `json:"phone"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			fail(http.StatusBadRequest, `Invalid request body; expected {"phone": "<digits with country code>"}.`, false)
+			return
+		}
+		phone, err := normalizePairingPhone(req.Phone)
+		if err != nil {
+			fail(http.StatusBadRequest, err.Error(), false)
+			return
+		}
+		// The code is a pairing secret: return it to the caller, never log it.
+		code, err := c.requestPairingCode(r.Context(), phone)
+		switch {
+		case err == nil:
+			_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "phone": phone})
+		case errors.Is(err, errAlreadyPaired):
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(c.snapshot())
+		case r.Context().Err() != nil:
+			// The caller went away; nobody is left to read a response.
+		case errors.Is(err, context.DeadlineExceeded):
+			fail(http.StatusGatewayTimeout, "Timed out waiting for WhatsApp to offer phone linking. Retry shortly.", true)
+		default:
+			fail(http.StatusBadGateway, fmt.Sprintf("WhatsApp did not issue a pairing code: %v", err), true)
+		}
 	}))
 }

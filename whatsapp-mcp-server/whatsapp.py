@@ -1385,6 +1385,83 @@ def mark_messages_read(
         return False, f"Unexpected error: {str(e)}"
 
 
+# Fields of GET /api/connection that are safe to hand to an agent. The QR code
+# is a short-lived pairing secret, so it never leaves the bridge client.
+_CONNECTION_STATUS_FIELDS = ("state", "connected", "paired", "message", "lastError", "updatedAt")
+
+PAIRING_CODE_INSTRUCTION = (
+    'On the phone, open WhatsApp → Linked devices → Link a device → "Link with phone number instead", '
+    "then enter the code."
+)
+
+
+def _public_connection_status(status: Any) -> dict[str, Any]:
+    if not isinstance(status, dict):
+        return {}
+    return {field: status.get(field) for field in _CONNECTION_STATUS_FIELDS}
+
+
+def _json_or_none(response: Any) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def get_connection_status() -> dict[str, Any]:
+    """Return the bridge's WhatsApp connection status without QR data."""
+    try:
+        response = requests.get(f"{WHATSAPP_API_BASE_URL}/connection", headers=_bridge_headers(), timeout=10)
+    except requests.RequestException as e:
+        return {"success": False, "message": f"Request error: {str(e)}"}
+    body = _json_or_none(response)
+    if response.status_code != 200 or not isinstance(body, dict):
+        return {"success": False, "message": f"Error: HTTP {response.status_code} - {response.text}"}
+    return {"success": True, **_public_connection_status(body)}
+
+
+def request_pairing_code(phone: str) -> dict[str, Any]:
+    """Ask the bridge for a phone-number pairing code for linking WhatsApp.
+
+    The bridge waits up to 30 seconds for WhatsApp to open a linking session,
+    so the HTTP timeout is longer than for other bridge calls.
+    """
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/connection/pair-phone",
+            json={"phone": phone},
+            headers=_bridge_headers(),
+            timeout=45,
+        )
+    except requests.RequestException as e:
+        return {"success": False, "message": f"Request error: {str(e)}"}
+    body = _json_or_none(response)
+    if not isinstance(body, dict):
+        return {"success": False, "message": f"Error: HTTP {response.status_code} - {response.text}"}
+    if response.status_code == 200 and body.get("code"):
+        return {
+            "success": True,
+            "code": body["code"],
+            "phone": body.get("phone"),
+            "instructions": PAIRING_CODE_INSTRUCTION,
+        }
+    if response.status_code == 409:
+        return {
+            "success": False,
+            "message": "WhatsApp is already linked on this bridge; no pairing code is needed.",
+            "status": _public_connection_status(body),
+        }
+    # Error bodies may embed the bridge status, which can carry a live QR code:
+    # only pass on the error text and the allow-listed status fields.
+    result: dict[str, Any] = {
+        "success": False,
+        "message": f"Error: HTTP {response.status_code} - {body.get('error') or 'unexpected bridge response'}",
+    }
+    if "status" in body:
+        result["status"] = _public_connection_status(body["status"])
+    return result
+
+
 def download_media(message_id: str, chat_jid: str) -> str | None:
     """Download media from a message and return the local file path.
 
