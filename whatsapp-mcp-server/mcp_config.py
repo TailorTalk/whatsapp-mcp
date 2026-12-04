@@ -11,6 +11,7 @@ TRANSPORT_ALIASES = {
 }
 DEFAULT_MCP_HOST = "127.0.0.1"
 DEFAULT_MCP_PORT = 8000
+MIN_AUTH_TOKEN_LENGTH = 16
 
 
 def resolve_transport(value: str | None) -> str:
@@ -51,3 +52,20 @@ def resolve_port(value: str | None) -> int:
     if not 1 <= port <= 65535:
         raise ValueError(f"Invalid WHATSAPP_MCP_PORT={value!r}; must be between 1 and 65535") from None
     return port
+
+
+def resolve_auth_token(value: str | None) -> str | None:
+    """Parse WHATSAPP_MCP_AUTH_TOKEN for the http/sse transports.
+
+    Unset or whitespace-only values mean no authentication (None).
+    Raises ValueError for tokens shorter than MIN_AUTH_TOKEN_LENGTH.
+    """
+    token = (value or "").strip()
+    if not token:
+        return None
+    if len(token) < MIN_AUTH_TOKEN_LENGTH:
+        raise ValueError(
+            f"WHATSAPP_MCP_AUTH_TOKEN is too short ({len(token)} chars); use at least "
+            f"{MIN_AUTH_TOKEN_LENGTH}, e.g. the output of `openssl rand -hex 32`"
+        )
+    return token

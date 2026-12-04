@@ -4,12 +4,14 @@ import sys
 import tempfile
 from typing import Annotated, Any
 
+import anyio
 from mcp.server.fastmcp import FastMCP, Image
 from pydantic import Field
 
+import http_auth
 import media_preview
 import transcription
-from mcp_config import resolve_host, resolve_port, resolve_transport
+from mcp_config import resolve_auth_token, resolve_host, resolve_port, resolve_transport
 from parent_watchdog import install_stdio_parent_watchdog
 from whatsapp import (
     MESSAGES_DB_PATH,
@@ -651,6 +653,15 @@ def shutdown_handler(signum, frame):
     sys.exit(0)
 
 
+def run_server(transport: str, auth_token: str | None) -> None:
+    """Serve MCP clients. http/sse require the bearer token when one is configured."""
+    if transport == "stdio" or auth_token is None:
+        mcp.run(transport=transport)
+        return
+    app = http_auth.build_http_app(mcp, transport, auth_token)
+    anyio.run(http_auth.serve_http_app, app, mcp.settings.host, mcp.settings.port, mcp.settings.log_level.lower())
+
+
 if __name__ == "__main__":
     # Capture before any await — os.getppid() is dynamic.
     parent_pid = os.getppid()
@@ -661,14 +672,17 @@ if __name__ == "__main__":
     # Resolve the transport first: host/port are only used (and validated) for the
     # network transports, so a bad WHATSAPP_MCP_PORT can't break a stdio launch.
     # The localhost default keeps a remote server unreachable until explicitly opened up.
+    auth_token = None
     try:
         transport = resolve_transport(os.getenv("WHATSAPP_MCP_TRANSPORT"))
         if transport != "stdio":
             mcp.settings.host = resolve_host(os.getenv("WHATSAPP_MCP_HOST"))
             mcp.settings.port = resolve_port(os.getenv("WHATSAPP_MCP_PORT"))
+            auth_token = resolve_auth_token(os.getenv("WHATSAPP_MCP_AUTH_TOKEN"))
             # stdout is reserved for the protocol on stdio; log startup to stderr.
             print(
-                f"WhatsApp MCP server listening on {mcp.settings.host}:{mcp.settings.port} via {transport}",
+                f"WhatsApp MCP server listening on {mcp.settings.host}:{mcp.settings.port} via {transport}"
+                + (" (bearer token required)" if auth_token else ""),
                 file=sys.stderr,
             )
     except ValueError as exc:
@@ -676,4 +690,4 @@ if __name__ == "__main__":
 
     if transport == "stdio":
         install_stdio_parent_watchdog("WHATSAPP_PARENT_WATCHDOG_S", parent_pid=parent_pid)
-    mcp.run(transport=transport)
+    run_server(transport, auth_token)

@@ -2,7 +2,7 @@
 
 import pytest
 
-from mcp_config import resolve_host, resolve_port, resolve_transport
+from mcp_config import resolve_auth_token, resolve_host, resolve_port, resolve_transport
 
 
 class TestResolveTransport:
@@ -76,3 +76,18 @@ class TestResolvePort:
         for value in ("0", "-1", "65536"):
             with pytest.raises(ValueError, match="Invalid WHATSAPP_MCP_PORT"):
                 resolve_port(value)
+
+
+class TestResolveAuthToken:
+    """Tests for resolve_auth_token()."""
+
+    @pytest.mark.parametrize("value", [None, "", "   ", "\t\n"])
+    def test_unset_disables_auth(self, value):
+        assert resolve_auth_token(value) is None
+
+    def test_valid_token_is_trimmed(self):
+        assert resolve_auth_token("  0123456789abcdef \n") == "0123456789abcdef"
+
+    def test_short_token_raises(self):
+        with pytest.raises(ValueError, match="WHATSAPP_MCP_AUTH_TOKEN is too short"):
+            resolve_auth_token("0123456789abcde")

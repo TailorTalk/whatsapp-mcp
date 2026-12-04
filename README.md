@@ -526,6 +526,7 @@ Copy `.env.example` to `.env` and configure as needed:
 | `WHATSAPP_MCP_TRANSPORT` | `stdio`                                | MCP transport to serve clients: `stdio`, `http`, or `sse` |
 | `WHATSAPP_MCP_HOST`    | `127.0.0.1`                              | Bind address for the `http`/`sse` transports |
 | `WHATSAPP_MCP_PORT`    | `8000`                                   | Port for the `http`/`sse` transports |
+| `WHATSAPP_MCP_AUTH_TOKEN` | unset                                 | Bearer token required on every `http`/`sse` request when set (min 16 chars); ignored for `stdio` |
 | `WHATSAPP_PARENT_WATCHDOG_S` | `30`                              | Stdio parent-liveness poll interval (seconds); exits on parent reparent only |
 
 ### MCP transport (stdio vs http/sse)
@@ -546,10 +547,21 @@ WHATSAPP_MCP_TRANSPORT=sse uv run main.py
 recommended choice for remote connections; `sse` is kept for older clients.
 
 > **Security:** `WHATSAPP_MCP_HOST` defaults to `127.0.0.1`, so the HTTP/SSE
-> server is reachable only from the local machine. The server has no built-in
-> authentication, and the underlying bridge can read and send WhatsApp messages
-> on your account. Only bind to a non-loopback address (e.g. `0.0.0.0`) if you
-> place an authenticating reverse proxy or tunnel in front of it.
+> server is reachable only from the local machine — but by any local process or
+> user, and the underlying bridge can read and send WhatsApp messages on your
+> account. Set `WHATSAPP_MCP_AUTH_TOKEN` to require
+> `Authorization: Bearer <token>` on every HTTP request (missing or wrong tokens
+> get a bare `401` with `WWW-Authenticate: Bearer`). Without it the server has
+> no authentication. The token travels in plain HTTP, so only bind to a
+> non-loopback address (e.g. `0.0.0.0`) behind TLS, such as a reverse proxy or
+> tunnel.
+
+```bash
+export WHATSAPP_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"  # give the same value to the client
+WHATSAPP_MCP_TRANSPORT=http uv run main.py
+# Claude Code: claude mcp add --transport http whatsapp http://127.0.0.1:8000/mcp \
+#   --header "Authorization: Bearer <token>"
+```
 
 ### Bridge authentication and media paths
 
