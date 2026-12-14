@@ -1525,3 +1525,19 @@ def download_media(message_id: str, chat_jid: str) -> str | None:
     except Exception as e:
         print(f"Unexpected error: {str(e)}")
         return None
+
+
+def get_media_filename(message_id: str, chat_jid: str) -> str | None:
+    """A media message's stored file name: the sender's own name for a document, the bridge's for other media."""
+    try:
+        conn = _connect_messages_db()
+        row = conn.execute(
+            "SELECT filename FROM messages WHERE id = ? AND chat_jid = ?", (message_id, chat_jid)
+        ).fetchone()
+        return row[0] if row and row[0] else None
+    except sqlite3.Error as e:
+        print(f"Database error: {e}")
+        return None
+    finally:
+        if "conn" in locals():
+            conn.close()

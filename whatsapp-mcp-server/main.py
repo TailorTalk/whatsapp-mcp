@@ -1,7 +1,11 @@
 import os
+import re
+import shutil
 import signal
 import sys
 import tempfile
+import time
+from pathlib import Path
 from typing import Annotated, Any
 
 import anyio
@@ -34,6 +38,9 @@ from whatsapp import (
 )
 from whatsapp import (
     get_last_interaction as whatsapp_get_last_interaction,
+)
+from whatsapp import (
+    get_media_filename as whatsapp_get_media_filename,
 )
 from whatsapp import (
     get_message_context as whatsapp_get_message_context,
@@ -479,9 +486,37 @@ def send_audio_message(recipient: str, media_path: str) -> dict[str, Any]:
     return {"success": success, "message": status_message}
 
 
+MEDIA_EXPORT_MAX_AGE_SECONDS = 7 * 24 * 60 * 60
+
+
+def _export_media(file_path: str, message_id: str, chat_jid: str, export_dir: Path) -> str:
+    """Copy downloaded media out of the bridge's store, which is the bridge account's alone, into export_dir.
+
+    The copy is named after the message and the file's own name, so a document keeps its extension (the store's
+    copy has none). It is made group-readable: give export_dir the reading account's group and the setgid bit.
+    Copies older than a week are deleted, so clients' files don't pile up there.
+    """
+    now = time.time()
+    for old in export_dir.iterdir():
+        try:
+            if old.is_file() and now - old.stat().st_mtime > MEDIA_EXPORT_MAX_AGE_SECONDS:
+                old.unlink()
+        except OSError:
+            pass
+    name = whatsapp_get_media_filename(message_id, chat_jid) or os.path.basename(file_path)
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", os.path.basename(name)).strip("._")[:100] or "media"
+    target = export_dir / f"{re.sub(r'[^A-Za-z0-9]', '', message_id)[:64]}-{safe_name}"
+    shutil.copyfile(file_path, target)
+    os.chmod(target, 0o640)
+    return str(target)
+
+
 @mcp.tool()
 def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
     """Download media from a WhatsApp message and get the local file path.
+
+    When WHATSAPP_MEDIA_EXPORT_DIR is set, the path is a copy in that folder, named after the file (a document keeps
+    its own name), so a client that can't read the bridge's store can still open it. Copies are kept for a week.
 
     Args:
         message_id: The ID of the message containing the media
@@ -491,11 +526,17 @@ def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
         A dictionary containing success status, a status message, and the file path if successful
     """
     file_path = whatsapp_download_media(message_id, chat_jid)
-
-    if file_path:
-        return {"success": True, "message": "Media downloaded successfully", "file_path": file_path}
-    else:
+    if not file_path:
         return {"success": False, "message": "Failed to download media"}
+
+    export_dir = os.getenv("WHATSAPP_MEDIA_EXPORT_DIR", "").strip()
+    if export_dir:
+        try:
+            file_path = _export_media(file_path, message_id, chat_jid, Path(export_dir))
+        except OSError as exc:
+            return {"success": False, "message": f"Downloaded, but could not copy it to {export_dir}: {exc}"}
+
+    return {"success": True, "message": "Media downloaded successfully", "file_path": file_path}
 
 
 @mcp.tool()

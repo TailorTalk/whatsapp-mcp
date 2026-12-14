@@ -522,6 +522,7 @@ Copy `.env.example` to `.env` and configure as needed:
 | `WHATSAPP_BRIDGE_TOKEN` | generated next to `WHATSMEOW_DB_PATH` as `.bridge-token` | Bearer token for bridge REST calls; also signed onto outbound webhook POSTs |
 | `WHATSAPP_HUB_URL` | `http://localhost:8767/ui/whatsapp` | AutoHub status/pairing page opened by macOS bridge notifications |
 | `WHATSAPP_MEDIA_ROOTS` | `~/.local/share/whatsapp-mcp/outbox`     | Path-list of directories allowed for outbound media files |
+| `WHATSAPP_MEDIA_EXPORT_DIR` | unset | Folder `download_media` copies each file into, under its own name, returning that path instead of the bridge's store. For a client running as another account: give the folder that account's group and the setgid bit. Copies are deleted after a week |
 | `WHATSAPP_DEVICE_NAME` | `whatsmeow` (whatsmeow default)          | Label shown for this connection under WhatsApp > Linked Devices. Set to a recognisable name. Applies at pair time only (re-pair to change) |
 | `WHATSAPP_MCP_TRANSPORT` | `stdio`                                | MCP transport to serve clients: `stdio`, `http`, or `sse` |
 | `WHATSAPP_MCP_HOST`    | `127.0.0.1`                              | Bind address for the `http`/`sse` transports |
@@ -601,6 +602,15 @@ Outbound `media_path` values are confined to `WHATSAPP_MEDIA_ROOTS`. The default
 outbox is `~/.local/share/whatsapp-mcp/outbox`, created on bridge startup. Move
 files there before calling `send_file` or `send_audio_message`, or set
 `WHATSAPP_MEDIA_ROOTS` to a colon-separated list of absolute directories.
+
+`download_media` returns a path inside the bridge's store, which holds the
+linked device's session too. When the MCP client runs as another account that
+must not read the store, set `WHATSAPP_MEDIA_EXPORT_DIR`: each download is
+copied there (mode 640, named after the message and the file's own name, so a
+document keeps its extension) and that path is returned. Make the folder the
+bridge account's, with the client's group and the setgid bit
+(`install -d -o whatsapp -g client -m 2750 <dir>`). Copies older than a week
+are deleted on the next download.
 
 ### Connection status and phone linking
 
